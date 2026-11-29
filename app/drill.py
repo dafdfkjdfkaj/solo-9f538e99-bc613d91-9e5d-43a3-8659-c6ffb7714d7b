@@ -22,8 +22,19 @@ BEHAVIOR_ANSWER = "answer"
 BEHAVIOR_ANSWER_ON_CANCEL = "answer_on_cancel"
 BEHAVIORS = (BEHAVIOR_NO_ANSWER, BEHAVIOR_ANSWER, BEHAVIOR_ANSWER_ON_CANCEL)
 
+MODE_REALTIME = "realtime"
+MODE_FAST_FORWARD = "fast_forward"
+MODES = (MODE_REALTIME, MODE_FAST_FORWARD)
+
 NO_ANSWER_GRACE_SECONDS = 2.5
 HANGUP_GRACE_SECONDS = 2.0
+# Fast-forward drills fail when an expected SIP reply does not arrive within
+# this wall-clock budget while the virtual clock is parked on one second.
+RECEIVE_TIMEOUT_SECONDS = 2.0
+
+
+class DrillReceiveTimeout(RuntimeError):
+    """Raised inside a fast-forward drill when an awaited packet never arrives."""
 
 
 @dataclass(frozen=True)
@@ -94,6 +105,7 @@ class SamplePhone:
         self.ring_started_at: float | None = None
         self.ring_observed: float | None = None
         self.answer_task: asyncio.TimerHandle | None = None
+        self.answer_due_at: float | None = None
         self.invite_msg: SipMessage | None = None
         self.cancel_msg: SipMessage | None = None
         self.caller_addr: tuple[str, int] | None = None
@@ -128,6 +140,11 @@ class SamplePhone:
             self.answer_task.cancel()
         if self.transport is not None:
             self.transport.close()
+
+    def trigger_answer(self) -> None:
+        """Fire a due answer in a fast-forward drill (virtual-clock driven)."""
+        self.answer_due_at = None
+        self._answer()
 
     # -- UDP -----------------------------------------------------------------
     def on_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
@@ -230,11 +247,19 @@ class SamplePhone:
         self._send(self._response(message, 180, "Ringing"))
         if self.spec.behavior == BEHAVIOR_ANSWER:
             delay = float(self.spec.answer_after_seconds or 0)
-            loop = asyncio.get_running_loop()
-            self.answer_task = loop.call_later(delay, self._answer)
-            self.drill.note(
-                f"{self.extension}: will answer in {delay:g}s unless cancelled"
-            )
+            if self.drill.mode == MODE_FAST_FORWARD:
+                # The virtual clock drives the answer; no wall-clock timer.
+                self.answer_due_at = self.drill.relative_now() + delay
+                self.drill.note(
+                    f"{self.extension}: will answer at drill second "
+                    f"{self.answer_due_at:g} unless cancelled"
+                )
+            else:
+                loop = asyncio.get_running_loop()
+                self.answer_task = loop.call_later(delay, self._answer)
+                self.drill.note(
+                    f"{self.extension}: will answer in {delay:g}s unless cancelled"
+                )
         elif self.spec.behavior == BEHAVIOR_ANSWER_ON_CANCEL:
             self.drill.note(f"{self.extension}: will answer when CANCEL arrives")
         else:
@@ -276,6 +301,7 @@ class SamplePhone:
         if self.answer_task is not None:
             self.answer_task.cancel()
             self.answer_task = None
+        self.answer_due_at = None
         self.ring_observed = self._elapsed_since_ring()
         # 200 for the CANCEL transaction first; then the INVITE outcome.
         self._send(self._response(message, 200, "OK"))
@@ -346,6 +372,7 @@ class _PhoneProtocol(asyncio.DatagramProtocol):
         self.phone = phone
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        self.phone.drill.mark_packet_received()
         self.phone.on_datagram(data, addr)
 
 
@@ -354,6 +381,7 @@ class _CallerProtocol(asyncio.DatagramProtocol):
         self.drill = drill
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        self.drill.mark_packet_received()
         self.drill.on_caller_datagram(data, addr)
 
 
@@ -366,13 +394,20 @@ class Drill:
         specs: list[PhoneSpec],
         plan: Plan,
         host: str = "127.0.0.1",
+        mode: str = MODE_REALTIME,
+        receive_timeout: float = RECEIVE_TIMEOUT_SECONDS,
     ) -> None:
         self.drill_id = drill_id
         self.specs = specs
         self.plan = plan
         self.host = host
+        if mode not in MODES:
+            raise ValueError(f"unknown drill mode: {mode}")
+        self.mode = mode
+        self.receive_timeout = receive_timeout
         self.created_at = datetime.now(timezone.utc)
         self.status = "created"
+        self.failure_reason: str | None = None
         self.connected_extension: str | None = None
         self.winner: Leg | None = None
         self.legs: dict[str, Leg] = {}
@@ -383,6 +418,8 @@ class Drill:
         self.caller_port: int | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.t0: float = 0.0
+        self.virtual_time: float = 0.0
+        self._packet_event = asyncio.Event()
         self._winner = asyncio.Event()
         self.done = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -436,9 +473,44 @@ class Drill:
 
     # -- helpers -------------------------------------------------------------
     def relative_now(self) -> float:
+        """Drill time in seconds: virtual time for fast-forward, wall time else."""
+        if self.mode == MODE_FAST_FORWARD:
+            return self.virtual_time
         if self.loop is None:
             return 0.0
         return self.loop.time() - self.t0
+
+    def wall_elapsed(self) -> float:
+        """Real elapsed wall-clock seconds, even for a fast-forward drill."""
+        if self.loop is None:
+            return 0.0
+        return self.loop.time() - self.t0
+
+    def mark_packet_received(self) -> None:
+        self._packet_event.set()
+
+    async def _drain(self, description: str, ready) -> None:
+        """Wait until ``ready()`` is true; fail the drill on receive timeout.
+
+        The event loop keeps processing UDP datagrams while we wait, so every
+        packet belonging to the current virtual second is handled before the
+        virtual clock is allowed to advance.
+        """
+        if ready():
+            return
+        self._packet_event.clear()
+        while True:
+            if ready():
+                return
+            try:
+                await asyncio.wait_for(
+                    self._packet_event.wait(), timeout=self.receive_timeout
+                )
+            except asyncio.TimeoutError:
+                raise DrillReceiveTimeout(
+                    f"receive timeout while waiting for: {description}"
+                ) from None
+            self._packet_event.clear()
 
     @property
     def from_uri(self) -> str:
@@ -481,7 +553,7 @@ class Drill:
     def _send_invite(self, leg: Leg) -> None:
         if self.loop is None or self.caller_transport is None:
             return
-        if self.loop.time() > self.t0 + leg.slot.stop:
+        if self.relative_now() > leg.slot.stop:
             leg.status = "skipped"
             self.note(f"{leg.slot.extension}: dial window elapsed before dialing")
             return
@@ -499,7 +571,7 @@ class Drill:
             from_tag=leg.from_tag,
             body=_sdp(self.host, 49999, leg.cseq),
         )
-        leg.invite_sent_at = self.loop.time()
+        leg.invite_sent_at = self.relative_now()
         leg.status = "inviting"
         self.caller_transport.sendto(
             message.to_bytes(), (self.host, leg.phone.port or 0)
@@ -528,7 +600,7 @@ class Drill:
             branch=leg.branch,
             from_tag=leg.from_tag,
         )
-        leg.cancel_sent_at = self.loop.time()
+        leg.cancel_sent_at = self.relative_now()
         if leg.status in ("inviting", "ringing"):
             leg.status = "cancelling"
         self.caller_transport.sendto(
@@ -605,7 +677,7 @@ class Drill:
             from_tag=leg.from_tag,
             to_tag=leg.remote_tag,
         )
-        leg.bye_sent_at = self.loop.time()
+        leg.bye_sent_at = self.relative_now()
         leg.status = "bye_sent"
         self.caller_transport.sendto(
             message.to_bytes(), (self.host, leg.phone.port or 0)
@@ -673,8 +745,8 @@ class Drill:
             # Retransmitted 2xx: the transaction was already ACKed/BYEd.
             return
         leg.twoxx_handled = True
-        now = self.loop.time() if self.loop else 0.0
-        within_window = now <= self.t0 + leg.slot.stop
+        now = self.relative_now()
+        within_window = now <= leg.slot.stop
         if (
             self.winner is None
             and leg.cancel_sent_at is None
@@ -762,6 +834,12 @@ class Drill:
                 self._send_cancel(leg)
 
     async def _run(self) -> None:
+        if self.mode == MODE_FAST_FORWARD:
+            await self._run_fast_forward()
+        else:
+            await self._run_realtime()
+
+    async def _run_realtime(self) -> None:
         assert self.loop is not None
         dial_task = asyncio.create_task(self._dial_all())
         stop_task = asyncio.create_task(self._stop_all())
@@ -795,6 +873,137 @@ class Drill:
             await self._finalize_no_answer()
             self.status = "no_answer"
         self.done.set()
+
+    # -- fast-forward (virtual clock, real UDP) ------------------------------
+    async def _run_fast_forward(self) -> None:
+        """Drive the same plan under a virtual clock, one drill second at a time.
+
+        For every virtual second the order is fixed:
+          1. extensions whose answer became due answer first;
+          2. extensions scheduled to be dialed this second are dialed;
+          3. ring windows ending this second are cancelled.
+        The clock only advances after every packet triggered within the
+        current second has been received and processed.
+        """
+        assert self.loop is not None
+        try:
+            last_second = max(slot.stop for slot in self.plan.slots)
+            while self.virtual_time <= last_second and self.winner is None:
+                tick = int(self.virtual_time)
+                await self._ff_answer_due(tick)
+                if self.winner is not None:
+                    break
+                await self._ff_dial_due(tick)
+                await self._ff_cancel_due(tick)
+                self.virtual_time = float(tick + 1)
+
+            if self.winner is not None:
+                await self._ff_settle_winner()
+                self.status = "connected"
+            else:
+                await self._ff_finalize_no_answer()
+                self.status = "no_answer"
+        except DrillReceiveTimeout as exc:
+            self.failure_reason = str(exc)
+            self.status = "failed"
+            self.note(f"drill failed: {exc}")
+        finally:
+            self.done.set()
+
+    async def _ff_answer_due(self, tick: int) -> None:
+        """Due answers are handled before anything else at this second."""
+        due = [
+            phone
+            for phone in self.phones.values()
+            if phone.answer_due_at is not None
+            and phone.answer_due_at <= self.virtual_time + 1e-9
+            and phone.state == "ringing"
+        ]
+        for phone in sorted(due, key=lambda item: item.extension):
+            self.note(
+                f"{phone.extension}: answer due at drill second {tick:g}, answering"
+            )
+            phone.trigger_answer()
+        if not due:
+            return
+        await self._drain(
+            "200 OK from due answering extension(s)",
+            lambda: self.winner is not None
+            or all(self.legs[phone.extension].answered for phone in due),
+        )
+
+    async def _ff_dial_due(self, tick: int) -> None:
+        """Dial every slot starting at this second (after due answers)."""
+        slots = sorted(
+            (slot for slot in self.plan.slots if slot.start == tick),
+            key=lambda item: item.extension,
+        )
+        dialed: list[Leg] = []
+        for slot in slots:
+            leg = self.legs[slot.extension]
+            if leg.status != "scheduled":
+                continue
+            self._send_invite(leg)
+            dialed.append(leg)
+        if not dialed:
+            return
+        await self._drain(
+            "180 Ringing for the extension(s) dialed this second",
+            lambda: all(
+                leg.status != "inviting" or leg.terminal for leg in dialed
+            ),
+        )
+
+    async def _ff_cancel_due(self, tick: int) -> None:
+        """Cancel legs whose ring window ends at this second."""
+        slots = sorted(
+            (slot for slot in self.plan.slots if slot.stop == tick),
+            key=lambda item: item.extension,
+        )
+        cancelled: list[Leg] = []
+        for slot in slots:
+            leg = self.legs[slot.extension]
+            if leg.status in ("inviting", "ringing") and leg.cancel_sent_at is None:
+                self._send_cancel(leg)
+                cancelled.append(leg)
+        if not cancelled:
+            return
+        await self._drain(
+            "CANCEL 200/487 (or racing INVITE 200) for ring windows ending now",
+            lambda: all(leg.terminal or leg.status == "bye_sent" for leg in cancelled),
+        )
+
+    async def _ff_settle_winner(self) -> None:
+        """Wait for every branch to settle after an extension connected."""
+        assert self.winner is not None
+        for leg in self.legs.values():
+            if leg is self.winner:
+                continue
+            if leg.status == "scheduled":
+                leg.status = "skipped"
+            elif (
+                leg.cancel_sent_at is None
+                and leg.status in ("inviting", "ringing")
+            ):
+                self._send_cancel(leg)
+        winner = self.winner
+        await self._drain(
+            "settlement CANCELs and the winning call's ACK",
+            lambda: winner.phone.in_call
+            and all(
+                leg is winner or leg.terminal or leg.status == "skipped"
+                for leg in self.legs.values()
+            ),
+        )
+
+    async def _ff_finalize_no_answer(self) -> None:
+        await self._drain(
+            "final responses for every cancelled leg",
+            lambda: all(
+                leg.terminal or leg.status == "skipped"
+                for leg in self.legs.values()
+            ),
+        )
 
     async def _finalize_no_answer(self) -> None:
         assert self.loop is not None
@@ -837,8 +1046,11 @@ class Drill:
         return {
             "drill_id": self.drill_id,
             "status": self.status,
+            "mode": self.mode,
+            "failure_reason": self.failure_reason,
             "created_at": self.created_at.isoformat(),
             "elapsed_seconds": round(self.relative_now(), 3),
+            "wall_elapsed_seconds": round(self.wall_elapsed(), 3),
             "caller_port": self.caller_port,
             "connected_extension": self.connected_extension,
             "total_limit_seconds": self.plan.limit,

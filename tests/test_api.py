@@ -101,3 +101,94 @@ async def test_unknown_drill_404() -> None:
     async with await client() as http:
         assert (await http.get("/api/drills/nope")).status_code == 404
         assert (await http.post("/api/drills/nope/hangup")).status_code == 404
+
+
+async def test_fast_forward_drill_finishes_quickly_with_drill_seconds() -> None:
+    async with await client() as http:
+        body = payload(
+            mode="fast_forward",
+            extensions=[
+                {"extension": "401", "ring_seconds": 600,
+                 "behavior": "no_answer"},
+                {"extension": "402", "ring_seconds": 20,
+                 "behavior": "no_answer"},
+            ],
+            total_limit_seconds=700,
+            max_concurrent=2,
+        )
+        created = await http.post("/api/drills", json=body)
+        assert created.status_code == 201
+        data = created.json()
+        assert data["mode"] == "fast_forward"
+        drill_id = data["drill_id"]
+        snap = (await http.get(f"/api/drills/{drill_id}")).json()
+        for _ in range(100):
+            snap = (await http.get(f"/api/drills/{drill_id}")).json()
+            if snap["status"] in ("connected", "no_answer", "failed", "ended"):
+                break
+            await asyncio.sleep(0.05)
+        assert snap["status"] == "no_answer"
+        assert snap["wall_elapsed_seconds"] < 5.0
+        phones = {item["extension"]: item for item in snap["extensions"]}
+        assert phones["401"]["ring_seconds_observed"] == 600
+
+
+async def test_realtime_and_fast_forward_drills_run_concurrently() -> None:
+    async with await client() as http:
+        slow = await http.post(
+            "/api/drills",
+            json=payload(
+                mode="realtime",
+                extensions=[
+                    {"extension": "501", "ring_seconds": 4, "behavior": "no_answer"},
+                    {"extension": "502", "ring_seconds": 4, "behavior": "no_answer"},
+                ],
+                total_limit_seconds=10,
+                max_concurrent=2,
+            ),
+        )
+        fast = await http.post(
+            "/api/drills",
+            json=payload(
+                mode="fast_forward",
+                extensions=[
+                    {"extension": "601", "ring_seconds": 300,
+                     "behavior": "no_answer"},
+                    {"extension": "602", "ring_seconds": 300,
+                     "behavior": "no_answer"},
+                ],
+                total_limit_seconds=700,
+                max_concurrent=2,
+            ),
+        )
+        assert slow.status_code == 201 and fast.status_code == 201
+        fast_id = fast.json()["drill_id"]
+        slow_id = slow.json()["drill_id"]
+        # The 300-second fast-forward drill finishes while the 4-second
+        # realtime drill is still running.
+        fast_snap = (await http.get(f"/api/drills/{fast_id}")).json()
+        for _ in range(100):
+            fast_snap = (await http.get(f"/api/drills/{fast_id}")).json()
+            if fast_snap["status"] in ("no_answer", "failed", "ended"):
+                break
+            await asyncio.sleep(0.05)
+        slow_snap = (await http.get(f"/api/drills/{slow_id}")).json()
+        assert fast_snap["status"] == "no_answer"
+        assert fast_snap["mode"] == "fast_forward"
+        assert slow_snap["status"] == "running"
+        assert slow_snap["mode"] == "realtime"
+        # Query and hangup endpoints keep working for both registries.
+        assert (await http.get(f"/api/drills/{slow_id}")).status_code == 200
+        # Let the realtime drill finish so the event loop stays clean.
+        for _ in range(100):
+            slow_snap = (await http.get(f"/api/drills/{slow_id}")).json()
+            if slow_snap["status"] in ("no_answer", "ended"):
+                break
+            await asyncio.sleep(0.1)
+        assert slow_snap["status"] == "no_answer"
+
+
+async def test_unknown_mode_rejected() -> None:
+    async with await client() as http:
+        resp = await http.post("/api/drills/plan", json=payload(mode="warp"))
+        assert resp.status_code == 422

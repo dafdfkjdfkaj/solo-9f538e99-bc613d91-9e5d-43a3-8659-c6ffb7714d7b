@@ -136,6 +136,10 @@
           <input id="capacity" type="number" min="1" max="6" value="2" />
         </label>
       </div>
+      <label class="field" style="flex-direction:row;align-items:center;gap:8px;margin-bottom:12px">
+        <input id="mode" type="checkbox" style="width:auto" />
+        <span>快进模式（虚拟时钟逐秒推进，仍走真实 UDP；报文时间与振铃时长按演练秒计时）</span>
+      </label>
       <div class="toolbar">
         <button class="btn secondary" id="plan-btn" type="button">仅校验排程</button>
         <button class="btn" id="start-btn" type="button">开始拨打</button>
@@ -222,6 +226,7 @@ function readForm() {
     }),
     total_limit_seconds: Number(document.getElementById("limit").value),
     max_concurrent: Number(document.getElementById("capacity").value),
+    mode: document.getElementById("mode").checked ? "fast_forward" : "realtime",
   };
 }
 
@@ -297,7 +302,8 @@ function stopPolling() {
 
 function renderSnapshot(snap) {
   document.getElementById("drill-meta").textContent =
-    `${snap.drill_id} · ${snap.status} · 已过 ${snap.elapsed_seconds}s`;
+    `${snap.drill_id} · ${snap.status} · ${snap.mode === "fast_forward" ? "快进" : "实时"}`
+    + ` · 演练 ${snap.elapsed_seconds}s / 墙钟 ${snap.wall_elapsed_seconds ?? snap.elapsed_seconds}s`;
   const rows = snap.extensions.map((ext) => {
     const state = ext.state === "in_call" ? "in_call" : ext.state;
     const plan = `${ext.planned_start_seconds}–${ext.planned_stop_seconds}s`;
@@ -330,9 +336,11 @@ function renderSnapshot(snap) {
   const hangupBtn = document.getElementById("hangup-btn");
   hangupBtn.disabled = !(snap.status === "connected" && snap.connected_extension);
 
-  if (["connected", "no_answer", "ended"].includes(snap.status)) {
+  if (["connected", "no_answer", "ended", "failed"].includes(snap.status)) {
     stopPolling();
-    if (snap.status === "no_answer") {
+    if (snap.status === "failed") {
+      showBanner("error", `演练失败（收包超时）：${snap.failure_reason ?? "未收到预期 SIP 报文"}`);
+    } else if (snap.status === "no_answer") {
       showBanner("info", "全部振铃时段结束，无人接听。");
     } else if (snap.status === "connected") {
       showBanner("ok", `分机 ${snap.connected_extension} 已接听，其余分支已停拨/取消。可点击“挂断”发 BYE。`);

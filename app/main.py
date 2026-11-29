@@ -10,7 +10,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from .drill import BEHAVIORS, Drill, PhoneSpec
+from .drill import BEHAVIORS, MODES, MODE_REALTIME, Drill, PhoneSpec
 from .planner import (
     MAX_EXTENSIONS,
     MAX_SECONDS,
@@ -28,7 +28,9 @@ app = FastAPI(
     description=(
         "值班台打一次电话，让 2～6 台本地样例分机都有机会接听。\n\n"
         "先排程：每台分机在总时限内响足填写的秒数，同时振铃台数不超过上限。"
-        "有解时通过真实 UDP 发送 SIP 信令；无解时返回 422 且**不发出任何 SIP 包**。"
+        "有解时通过真实 UDP 发送 SIP 信令；无解时返回 422 且**不发出任何 SIP 包**。\n\n"
+        "mode=fast_forward 时启用虚拟时钟逐秒快进：仍然走真实 UDP，"
+        "但报文时间与振铃时长全部按演练秒计时，长振铃演练可在几秒墙钟内跑完。"
     ),
 )
 
@@ -98,6 +100,7 @@ class DrillRequest(BaseModel):
                     ],
                     "total_limit_seconds": 60,
                     "max_concurrent": 2,
+                    "mode": "realtime",
                 }
             ]
         }
@@ -117,12 +120,21 @@ class DrillRequest(BaseModel):
         le=MAX_EXTENSIONS,
         description="最多同时振铃的分机台数。",
     )
+    mode: str = Field(
+        default=MODE_REALTIME,
+        description=(
+            "realtime（实时按墙钟跑）| fast_forward（快进：虚拟时钟逐秒推进，"
+            "仍通过真实 UDP 收发 SIP；报文时间与振铃时长均为演练秒）。"
+        ),
+    )
 
     @model_validator(mode="after")
     def _unique(self) -> "DrillRequest":
         seen = [item.extension for item in self.extensions]
         if len(seen) != len(set(seen)):
             raise ValueError("extension numbers must be unique")
+        if self.mode not in MODES:
+            raise ValueError(f"mode must be one of {', '.join(MODES)}")
         return self
 
     def to_rings(self) -> list[ExtensionRing]:
@@ -141,6 +153,7 @@ class PlanResponse(BaseModel):
 class DrillCreated(BaseModel):
     drill_id: str
     status: str
+    mode: str
     plan: dict
     connected_extension: str | None = None
 
@@ -187,6 +200,7 @@ async def _start_drill(request: DrillRequest) -> Drill:
         ],
         plan=plan,
         host=HOST,
+        mode=request.mode,
     )
     await drills.add(drill)
     await drill.start()
@@ -197,7 +211,7 @@ async def _start_drill(request: DrillRequest) -> Drill:
     "/api/drills",
     response_model=DrillCreated,
     status_code=201,
-    summary="排程并开始真实拨号",
+    summary="排程并开始真实拨号（可选快进模式）",
     response_description="已启动的演练与排程方案",
 )
 async def create_drill(request: DrillRequest) -> DrillCreated:
@@ -205,6 +219,7 @@ async def create_drill(request: DrillRequest) -> DrillCreated:
     return DrillCreated(
         drill_id=drill.drill_id,
         status=drill.status,
+        mode=drill.mode,
         plan=drill.plan.as_dict(),
     )
 

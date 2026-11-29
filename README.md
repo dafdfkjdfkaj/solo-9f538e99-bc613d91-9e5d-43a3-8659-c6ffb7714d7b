@@ -19,6 +19,28 @@
      和 `BYE`（样例分机支持"CANCEL 时恰好回 INVITE 的 200"的竞态行为）。
 5. 查询接口返回接通分机、每台话机是否仍在通话、以及实际收发的每一条信令。
 
+## 实时与快进两种模式
+
+创建演练时通过 `mode` 选择：
+
+- `realtime`（默认）：按墙钟真实流逝拨号/取消，一场 600 秒的演练就要跑 600 秒。
+- `fast_forward`（快进）：**仍通过真实 UDP 收发 SIP**，但由虚拟时钟逐秒驱动，
+  每场快进演练独立计时：
+  - 报文时间戳（`at_seconds`）和振铃实测时长全部使用"演练秒"，与墙钟解耦；
+  - 虚拟时钟停在某一秒时，必须把这一秒发出的报文以及同秒触发的信令全部收发
+    处理完，才会推进到下一秒或对外公布拨号结果；
+  - 同秒事件固定顺序：**先处理已振铃分机到点接听，再拨同秒待拨分机**；一旦
+    接听成功，后续待拨分机直接跳过（`skipped`，不发 INVITE）；
+  - 等待预期报文超过收包超时（默认 2 秒墙钟）即判定演练失败，查询返回
+    `status="failed"` 与 `failure_reason`；
+  - 600 秒振铃的无人接听样例，开场后 5 秒墙钟内即可查到 `no_answer`，该分机
+    仍记录为响铃 600 秒。
+
+快进场与实时场相互独立，可同时运行；原 `GET /api/drills/{id}` 查询与
+`POST /api/drills/{id}/hangup` 挂断对两种模式都适用。查询快照额外给出
+`mode`、`failure_reason`、`elapsed_seconds`（演练秒）与
+`wall_elapsed_seconds`（实际墙钟秒）。
+
 ## 样例分机行为
 
 每台分机可设置为：
@@ -52,8 +74,8 @@ uvicorn app.main:app --reload
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | POST | `/api/drills/plan` | 只校验排程，不拨号 |
-| POST | `/api/drills` | 排程并开始真实拨号；无解返回 422 且不拨号 |
-| GET | `/api/drills/{id}` | 接通分机、各分机是否在通话、信令记录 |
+| POST | `/api/drills` | 排程并开始真实拨号；`mode=realtime/fast_forward`；无解返回 422 且不拨号 |
+| GET | `/api/drills/{id}` | 接通分机、各分机是否在通话、信令记录（快进场含失败原因与墙钟/演练秒） |
 | POST | `/api/drills/{id}/hangup` | 对已接通通话发 BYE |
 | GET | `/docs` | Swagger UI |
 
@@ -67,9 +89,13 @@ uvicorn app.main:app --reload
     {"extension": "103", "ring_seconds": 10, "behavior": "answer_on_cancel"}
   ],
   "total_limit_seconds": 60,
-  "max_concurrent": 2
+  "max_concurrent": 2,
+  "mode": "realtime"
 }
 ```
+
+把 `mode` 改为 `"fast_forward"` 即得到同排程的快进演练；排程内容（各分机振铃
+窗口）不变，只是时钟由虚拟秒驱动。
 
 `POST /api/drills` 成功返回 `201` 与 `drill_id`/`plan`。无解时 `422` 的 `detail`
 形如：
@@ -85,9 +111,11 @@ uvicorn app.main:app --reload
 }
 ```
 
-`GET /api/drills/{id}` 返回 `status`（`running`/`connected`/`no_answer`/`ended`）、
-`connected_extension`、每台分机的 `state`/`still_in_call`/`ring_seconds_observed`，
-以及 `signaling` 数组中按时间排序的实际收发报文（含原始 SIP 文本）。
+`GET /api/drills/{id}` 返回 `status`（`running`/`connected`/`no_answer`/`ended`/
+`failed`）、`mode`、`failure_reason`、`connected_extension`、每台分机的
+`state`/`still_in_call`/`ring_seconds_observed`，以及 `signaling` 数组中按时间
+排序的实际收发报文（含原始 SIP 文本）。快进场里 `elapsed_seconds` 是演练秒，
+`wall_elapsed_seconds` 是真实墙钟秒。
 
 ## 排程语义
 
@@ -105,4 +133,5 @@ pytest
 ```
 
 测试覆盖：排程与穷举结果逐例对照、SIP 报文编解码、真实 UDP 演练（接听停拨、
-无接听响满时长、迟到 200 补 ACK+BYE），以及 HTTP 接口。
+无接听响满时长、迟到 200 补 ACK+BYE）、快进演练（600 秒长振铃 5 秒墙钟内完成、
+同秒接听优先于待拨、收包超时失败、快进挂断、实时/快进并发）以及 HTTP 接口。
